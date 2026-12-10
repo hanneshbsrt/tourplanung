@@ -8,7 +8,7 @@ Layout der Papiervorlage (TourBeispiel.pdf) – plus eine Sammel-PDF zum Drucken
 
 Reihenfolge wie in der Tourplanung:
   Fahrer in der Reihenfolge der Fahrer-Optionen in Notion,
-  Stopps nach "Stopp" (Zahl, leer = hinten), dann nach Stadt (Notion-Optionsreihenfolge).
+  Stopps nach "StoppNr." (leer = hinten), dann nach Stadt (Notion-Optionsreihenfolge).
 
 Aufruf:
   python tourscheine.py --tag Freitag
@@ -51,6 +51,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 DATA_SOURCE_ID = "19fae2f4-5c90-822d-a1a4-07f8fad65448"  # Anrufliste (Kopie) → Anrufliste (1)
 NOTION_VERSION = "2025-09-03"
 API = "https://api.notion.com/v1"
+POS_FELD = "StoppNr."  # Reihenfolge auf der Tour (Zahl, Text oder Auswahl – leer = nach Stadt dahinter)
 
 WOCHENTAGE = ["Montag", "Dienstag", "Mittwoch", "Donnerstag", "Freitag", "Samstag", "Sonntag"]
 MIN_ZEILEN = 20          # Tourtabelle hat mindestens 20 Zeilen wie die Vorlage
@@ -171,18 +172,19 @@ def hole_stopps(notion: Notion, tag: str) -> tuple[list[dict], list[str], list[s
         "filter": {"and": [
             {"property": "Tag", "select": {"equals": tag}},
             {"property": "Touren-Check", "checkbox": {"equals": True}},
-        ]}
+        ]},
+        # gleiche Sortierung wie die Tagesansicht in der Tourplanung
+        "sorts": [{"property": "Stadt", "direction": "ascending"}],
     })
 
     stopps = []
     for pg in pages:
         p = pg["properties"]
-        stopp_nr = (p.get("Stopp") or {}).get("number")
         stopps.append({
             "kunde": _text(p.get(title_name)),
             "fahrer": _text(p.get("Fahrer")),
             "stadt": _text(p.get("Stadt")),
-            "stopp": stopp_nr,
+            "pos": zahl(_text(p.get(POS_FELD))),
             "zahlungsart": _text(p.get("Zahlungsart")),
             "beifahrer": _text(p.get("Beifahrer")),
             "keller": bool((p.get("Keller?") or {}).get("checkbox")),
@@ -196,19 +198,23 @@ def hole_stopps(notion: Notion, tag: str) -> tuple[list[dict], list[str], list[s
 
 # ---------------------------------------------------------------- Sortierung
 
+def zahl(txt: str) -> float | None:
+    """'3', '3.', '03', '2,5' → Zahl; leer/kein Wert → None."""
+    m = re.search(r"\d+(?:[.,]\d+)?", txt or "")
+    return float(m.group().replace(",", ".")) if m else None
+
+
 def sortiere(stopps: list[dict], fahrer_order: list[str], stadt_order: list[str]) -> dict[str, list[dict]]:
     def idx(lst, v):
         return lst.index(v) if v in lst else len(lst)
 
+    # 1. StoppNr. aufsteigend (leer = ans Ende)  2. Stadt in Notion-Optionsreihenfolge.
+    # Python-sort ist stabil: bei Gleichstand bleibt Notions Reihenfolge erhalten.
     touren: dict[str, list[dict]] = {}
     for s in stopps:
         touren.setdefault(s["fahrer"] or "Ohne Fahrer", []).append(s)
-    for f, lst in touren.items():
-        lst.sort(key=lambda s: (
-            s["stopp"] is None, s["stopp"] or 0,
-            idx(stadt_order, s["stadt"]),
-            s["kunde"].lower(),
-        ))
+    for lst in touren.values():
+        lst.sort(key=lambda s: (s.get("pos") is None, s.get("pos") or 0, idx(stadt_order, s["stadt"])))
     reihenfolge = sorted(touren, key=lambda f: (f == "Ohne Fahrer", idx(fahrer_order, f), f))
     return {f: touren[f] for f in reihenfolge}
 
