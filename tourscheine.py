@@ -51,6 +51,7 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 DATA_SOURCE_ID = "19fae2f4-5c90-822d-a1a4-07f8fad65448"  # Anrufliste (Kopie) → Anrufliste (1)
 NOTION_VERSION = "2025-09-03"
 API = "https://api.notion.com/v1"
+OHNE_FAHRER = "Ohne Fahrer"  # Gruppe für Stopps ohne Fahrer
 
 WOCHENTAGE = ["Montag", "Dienstag", "Mittwoch", "Donnerstag", "Freitag", "Samstag", "Sonntag"]
 MIN_ZEILEN = 20          # Tourtabelle hat mindestens 20 Zeilen wie die Vorlage
@@ -117,6 +118,15 @@ class Notion:
 
     def schema(self, ds_id: str) -> dict:
         return self._check(self.s.get(f"{API}/data_sources/{ds_id}"))
+
+    def update_page(self, page_id: str, properties: dict) -> dict:
+        import time
+        for versuch in range(5):
+            r = self.s.patch(f"{API}/pages/{page_id}", json={"properties": properties})
+            if r.status_code != 429:  # 429 = zu viele Anfragen → kurz warten
+                return self._check(r)
+            time.sleep(float(r.headers.get("Retry-After", 1)) * (versuch + 1))
+        return self._check(r)
 
     def query(self, ds_id: str, body: dict) -> list[dict]:
         out, cursor = [], None
@@ -205,10 +215,10 @@ def sortiere(stopps: list[dict], fahrer_order: list[str], stadt_order: list[str]
     # Notions Reihenfolge erhalten.
     touren: dict[str, list[dict]] = {}
     for s in stopps:
-        touren.setdefault(s["fahrer"] or "Ohne Fahrer", []).append(s)
+        touren.setdefault(s["fahrer"] or OHNE_FAHRER, []).append(s)
     for lst in touren.values():
         lst.sort(key=lambda s: idx(stadt_order, s["stadt"]))
-    reihenfolge = sorted(touren, key=lambda f: (f == "Ohne Fahrer", idx(fahrer_order, f), f))
+    reihenfolge = sorted(touren, key=lambda f: (f == OHNE_FAHRER, idx(fahrer_order, f), f))
     return {f: touren[f] for f in reihenfolge}
 
 
@@ -354,9 +364,11 @@ def baue_pdf(ziel, story: list, titel: str = "Tourschein") -> None:
     doc.build(story)
 
 
-def lade_touren(tag: str, fahrer: list[str] | None = None,
-                demo: str | None = None) -> dict[str, list[dict]]:
-    """{fahrer: [stopp, …]} vorsortiert nach Stadt."""
+def lade_touren(tag: str, fahrer: list[str] | None = None, demo: str | None = None,
+                mit_leeren: bool = False) -> dict[str, list[dict]]:
+    """{fahrer: [stopp, …]} vorsortiert nach Stadt.
+    mit_leeren=True: zusätzlich alle Fahrer ohne Stopps (leere Liste) und 'Ohne Fahrer' –
+    damit man ihnen in der App Stopps zuschieben kann."""
     if demo:
         d = json.loads(Path(demo).read_text(encoding="utf-8"))
         stopps = [s for s in d["stopps"] if s.get("tag", tag) == tag]
@@ -369,7 +381,20 @@ def lade_touren(tag: str, fahrer: list[str] | None = None,
         touren = {f: v for f, v in touren.items() if f in fahrer}
     if not touren:
         raise TourscheinFehler(f"Keine Stopps für {tag} mit Touren-Check gefunden.")
+    if mit_leeren:
+        alle = [f for f in fahrer_order if f not in touren]
+        touren = {f: touren.get(f, []) for f in
+                  sorted(set(touren) | set(alle) | {OHNE_FAHRER},
+                         key=lambda f: (f == OHNE_FAHRER, fahrer_order.index(f) if f in fahrer_order
+                                        else len(fahrer_order), f))}
     return touren
+
+
+def setze_fahrer(page_id: str, fahrer: str | None) -> None:
+    """Schreibt den Fahrer eines Stopps in die Anrufliste (None = Fahrer leeren)."""
+    if not page_id:
+        raise TourscheinFehler("Stopp hat keine Notion-ID.")
+    Notion(lade_token()).update_page(page_id, {"Fahrer": {"select": {"name": fahrer} if fahrer else None}})
 
 
 def pdfs_aus_touren(touren: dict[str, list[dict]], tag: str, datum: str) -> dict[str, bytes]:

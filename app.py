@@ -11,7 +11,7 @@ import zipfile
 import streamlit as st
 from streamlit_sortables import sort_items
 
-from tourscheine import (WOCHENTAGE, TourscheinFehler, dateiname, lade_touren, naechstes_datum,
+from tourscheine import (OHNE_FAHRER, setze_fahrer, WOCHENTAGE, TourscheinFehler, dateiname, lade_touren, naechstes_datum,
                          pdfs_aus_touren, warnhinweis)
 
 st.set_page_config(page_title="Tourscheine", page_icon="🚚", layout="wide")
@@ -46,6 +46,8 @@ st.markdown(f"""
   .ts-fahrer {{ display: flex; justify-content: space-between; align-items: baseline; gap: .5rem; }}
   .ts-fahrer .name {{ font-weight: 700; font-size: 1.08rem; font-stretch: 108%; }}
   .ts-fahrer .rechts {{ display: flex; align-items: baseline; gap: .45rem; }}
+  .ts-kellerzeile {{ display: flex; flex-wrap: wrap; gap: .4rem; margin: 0 0 .5rem; }}
+  .ts-warnzeile + .ts-warnzeile {{ margin-top: .3rem; }}
   .ts-keller {{ background: #4A2C8F; color: #fff; font-size: .74rem; font-weight: 700; letter-spacing: .04em;
                 padding: .1rem .45rem; border-radius: .25rem; white-space: nowrap; }}
   .ts-fahrer .anzahl {{ color: #5B6470; font-size: .88rem; white-space: nowrap; font-variant-numeric: tabular-nums; }}
@@ -65,8 +67,27 @@ LISTEN_STIL = f"""
 @import url('{SCHRIFT}');
 html, body {{ background: transparent !important; }}
 .sortable-component, .sortable-item {{ font-family: Archivo, system-ui, sans-serif; }}
-.sortable-component.vertical .sortable-container {{ padding: 0; min-width: 0; }}
-.sortable-container-body {{ background: transparent; padding: 0; min-height: 0; counter-reset: pos; }}
+.sortable-component.vertical {{
+  display: grid !important; grid-template-columns: repeat(auto-fill, minmax(270px, 1fr));
+  gap: 14px; align-items: start; background: transparent; padding: 0; margin: 0;
+}}
+.sortable-component.vertical .sortable-container {{
+  padding: 10px 12px 12px; min-width: 0; margin: 0; width: auto;
+  background: #FFFFFF; border: 1px solid {LINIE}; border-radius: 8px;
+}}
+.sortable-container-header {{
+  padding: 0 0 8px; margin: 0; background: transparent; color: {TINTE};
+  font-weight: 700; font-size: 16px; text-align: left;
+}}
+.sortable-container-body {{
+  background: transparent; padding: 0; min-height: 46px; counter-reset: pos;
+  border-radius: 6px;
+}}
+.sortable-container-body:empty {{ border: 2px dashed {LINIE}; }}
+.sortable-container-body:empty::after {{
+  content: "Stopps hierher ziehen"; display: flex; height: 42px; align-items: center;
+  justify-content: center; color: #8A929C; font-size: 13px;
+}}
 .sortable-item, .sortable-item:hover {{
   counter-increment: pos; position: relative; display: block; margin: 0 0 6px 0; width: 100%;
   padding: 7px 10px 7px 46px; text-align: left; white-space: pre-line; line-height: 1.3;
@@ -114,7 +135,7 @@ if passwort and st.session_state.get("ok") is not True:
 
 touren_da = "touren" in st.session_state
 if touren_da:
-    _t = st.session_state.touren
+    _t = {f: l for f, l in st.session_state.touren.items() if l and f != OHNE_FAHRER}
     stand = (f"Geladen: <b>{html.escape(st.session_state.tag)}</b>, {plural(len(_t), 'Fahrer', 'Fahrer')}, "
              f"{plural(sum(map(len, _t.values())), 'Stopp', 'Stopps')}")
 else:
@@ -133,7 +154,7 @@ if c3.button("Touren aus Notion laden", type="primary" if not touren_da else "se
              icon=":material/cloud_download:", use_container_width=True):
     try:
         with st.spinner(f"Lade Touren für {tag} aus Notion …"):
-            st.session_state.touren = lade_touren(tag)
+            st.session_state.touren = lade_touren(tag, mit_leeren=True)
     except TourscheinFehler as e:
         st.error(f"**Touren konnten nicht geladen werden.** {e}", icon=":material/error:")
         st.stop()
@@ -179,35 +200,64 @@ def label(s: dict) -> str:
 
 
 # ------------------------------------------------------------------ 2. Reihenfolge
-schritt(2, f"Reihenfolge festlegen ({tag_geladen})",
-        "Stopps an die richtige Position ziehen, oben ist der erste Stopp. Am Tablet kurz gedrückt halten, "
-        "dann ziehen. Die Reihenfolge gilt nur für diese Sitzung und wird nicht in Notion gespeichert.")
+schritt(2, f"Touren festlegen ({tag_geladen})",
+        "Stopps innerhalb einer Spalte ziehen = Reihenfolge (oben ist der erste Stopp; wird nicht gespeichert). "
+        "Stopp zu einem <b>anderen Fahrer</b> ziehen = Fahrer wird <b>sofort in Notion</b> geändert. "
+        "Am Tablet kurz gedrückt halten, dann ziehen.")
+uebersicht = st.container()  # wird unten befüllt, wenn die neue Aufteilung feststeht
 
-neu: dict[str, list[dict]] = {}
-spalten = st.columns(3, gap="medium")
-for i, (fahrer, lst) in enumerate(touren.items()):
-    # eindeutige Beschriftungen (falls ein Kunde doppelt vorkommt)
-    labels, zuordnung = [], {}
+# eindeutige Beschriftungen über alle Fahrer (falls ein Kunde doppelt vorkommt)
+zuordnung: dict[str, dict] = {}
+spalten_daten = []
+for fahrer, lst in touren.items():
+    labels = []
     for s in lst:
         l, n = label(s), 2
         while l in zuordnung:
             l, n = f"{label(s)} ({n})", n + 1
         labels.append(l)
         zuordnung[l] = s
-    warn = [s["kunde"] for s in lst if ohne_beifahrer(s)]
-    n_keller = sum(1 for s in lst if s["keller"])
-    keller_badge = f'<span class="ts-keller">🟪 {n_keller}× KELLER</span>' if n_keller else ""
-    with spalten[i % 3]:
-        with st.container(border=True, key=f"karte{'_warn' if warn else ''}_{i}"):
-            st.markdown(f'<div class="ts-fahrer"><span class="name">{html.escape(fahrer)}</span>'
-                        f'<span class="rechts">{keller_badge}'
-                        f'<span class="anzahl">{plural(len(lst), "Stopp", "Stopps")}</span></span></div>'
-                        + (f'<div class="ts-warnzeile">⚠️ Keller ohne Beifahrer: '
-                           f'{html.escape(", ".join(warn))}</div>' if warn else ""),
-                        unsafe_allow_html=True)
-            sortiert = sort_items(labels, direction="vertical", custom_style=LISTEN_STIL,
-                                  key=f"sort_{tag_geladen}_{fahrer}_{st.session_state.ladung}")
-    neu[fahrer] = [zuordnung[l] for l in sortiert]
+    spalten_daten.append({"header": fahrer, "items": labels})
+
+ergebnis = sort_items(spalten_daten, multi_containers=True, direction="vertical", custom_style=LISTEN_STIL,
+                      key=f"sort_{tag_geladen}_{st.session_state.ladung}")
+neu: dict[str, list[dict]] = {c["header"]: [zuordnung[l] for l in c["items"]] for c in ergebnis}
+
+# Fahrerwechsel sofort nach Notion zurückschreiben
+for fahrer, lst in neu.items():
+    ziel = "" if fahrer == OHNE_FAHRER else fahrer
+    for s in lst:
+        if s["fahrer"] == ziel or s.get("fehlgeschlagen") == ziel:
+            continue
+        try:
+            with st.spinner(f"Speichere {s['kunde']} → {ziel or 'ohne Fahrer'} in Notion …"):
+                setze_fahrer(s.get("id", ""), ziel or None)
+            s["fahrer"] = ziel
+            s.pop("fehlgeschlagen", None)
+            st.toast(f"**{s['kunde']}** → {ziel or 'ohne Fahrer'} (in Notion gespeichert)", icon="✅")
+        except TourscheinFehler as e:
+            s["fehlgeschlagen"] = ziel
+            st.error(f"**{s['kunde']}** konnte nicht zu {ziel or 'ohne Fahrer'} verschoben werden: {e} "
+                     "In Notion steht weiterhin der alte Fahrer.", icon=":material/error:")
+
+# Übersicht über der Fläche: Keller und Warnungen je Fahrer (aktueller Stand)
+with uebersicht:
+    keller = [(f, sum(1 for s in l if s["keller"])) for f, l in neu.items() if any(s["keller"] for s in l)]
+    if keller:
+        st.markdown('<div class="ts-kellerzeile">' + "".join(
+            f'<span class="ts-keller">🟪 {html.escape(f)}: {n}× KELLER</span>' for f, n in keller) + "</div>",
+            unsafe_allow_html=True)
+    for f, l in neu.items():
+        warn = [s["kunde"] for s in l if ohne_beifahrer(s)]
+        if warn:
+            st.markdown(f'<div class="ts-warnzeile">⚠️ <b>{html.escape(f)}</b> – Keller ohne Beifahrer: '
+                        f'{html.escape(", ".join(warn))}</div>', unsafe_allow_html=True)
+    if neu.get(OHNE_FAHRER):
+        st.markdown(f'<div class="ts-warnzeile">⚠️ {plural(len(neu[OHNE_FAHRER]), "Stopp", "Stopps")} ohne Fahrer '
+                    '– bekommt keinen Tourschein.</div>', unsafe_allow_html=True)
+
+# nur Fahrer mit Stopps bekommen einen Tourschein
+druck = {f: l for f, l in neu.items() if l and f != OHNE_FAHRER}
 
 # ------------------------------------------------------------------ 3. PDFs
 def pdfs_veraltet() -> bool:
@@ -215,22 +265,22 @@ def pdfs_veraltet() -> bool:
     _, datum_e, touren_e = st.session_state.pdfs
     # gleiche Stopp-Objekte aus der Sitzung → Vergleich über id() erkennt jede Umsortierung
     return (datum_e != datum or
-            {f: [id(s) for s in l] for f, l in touren_e.items()} != {f: [id(s) for s in l] for f, l in neu.items()})
+            {f: [id(s) for s in l] for f, l in touren_e.items()} != {f: [id(s) for s in l] for f, l in druck.items()})
 
 
 schritt(3, "Tourscheine drucken", f"Erstellt einen Schein pro Fahrer mit Datum {datum:%d.%m.%Y}.")
 aktuell = "pdfs" in st.session_state and not pdfs_veraltet()
 if st.button("Tourscheine erstellen", type="secondary" if aktuell else "primary", icon=":material/print:"):
     with st.spinner("Erstelle PDFs …"):
-        st.session_state.pdfs = (pdfs_aus_touren(neu, tag_geladen, datum.strftime("%d.%m.%Y")),
-                                 datum, neu)
+        st.session_state.pdfs = (pdfs_aus_touren(druck, tag_geladen, datum.strftime("%d.%m.%Y")),
+                                 datum, druck)
     st.rerun()  # damit „Erstellen“ zurücktritt und der Download die Hauptaktion ist
 
 if "pdfs" in st.session_state:
     dateien, datum_e, touren_e = st.session_state.pdfs
     alle = f"Alle_Tourscheine_{tag_geladen}.pdf"
     if pdfs_veraltet():
-        st.warning("Reihenfolge oder Datum wurde seit dem Erstellen geändert. "
+        st.warning("Touren oder Datum wurden seit dem Erstellen geändert. "
                    "Bitte „Tourscheine erstellen“ erneut klicken, sonst druckst du den alten Stand.",
                    icon=":material/history:")
     else:
