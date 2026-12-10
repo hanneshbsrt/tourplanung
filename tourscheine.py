@@ -8,7 +8,7 @@ Layout der Papiervorlage (TourBeispiel.pdf) – plus eine Sammel-PDF zum Drucken
 
 Reihenfolge wie in der Tourplanung:
   Fahrer in der Reihenfolge der Fahrer-Optionen in Notion,
-  Stopps nach "StoppNr." (leer = hinten), dann nach Stadt (Notion-Optionsreihenfolge).
+  Stopps nach Stadt (Notion-Optionsreihenfolge); die genaue Reihenfolge legt man in der App per Drag & Drop fest.
 
 Aufruf:
   python tourscheine.py --tag Freitag
@@ -51,7 +51,6 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 DATA_SOURCE_ID = "19fae2f4-5c90-822d-a1a4-07f8fad65448"  # Anrufliste (Kopie) → Anrufliste (1)
 NOTION_VERSION = "2025-09-03"
 API = "https://api.notion.com/v1"
-POS_FELD = "StoppNr."  # Reihenfolge auf der Tour (Zahl, Text oder Auswahl – leer = nach Stadt dahinter)
 
 WOCHENTAGE = ["Montag", "Dienstag", "Mittwoch", "Donnerstag", "Freitag", "Samstag", "Sonntag"]
 MIN_ZEILEN = 20          # Tourtabelle hat mindestens 20 Zeilen wie die Vorlage
@@ -119,15 +118,6 @@ class Notion:
     def schema(self, ds_id: str) -> dict:
         return self._check(self.s.get(f"{API}/data_sources/{ds_id}"))
 
-    def update_page(self, page_id: str, properties: dict) -> dict:
-        import time
-        for versuch in range(5):
-            r = self.s.patch(f"{API}/pages/{page_id}", json={"properties": properties})
-            if r.status_code != 429:  # 429 = zu viele Anfragen → kurz warten
-                return self._check(r)
-            time.sleep(float(r.headers.get("Retry-After", 1)) * (versuch + 1))
-        return self._check(r)
-
     def query(self, ds_id: str, body: dict) -> list[dict]:
         out, cursor = [], None
         while True:
@@ -193,7 +183,6 @@ def hole_stopps(notion: Notion, tag: str) -> tuple[list[dict], list[str], list[s
             "kunde": _text(p.get(title_name)),
             "fahrer": _text(p.get("Fahrer")),
             "stadt": _text(p.get("Stadt")),
-            "pos": zahl(_text(p.get(POS_FELD))),
             "zahlungsart": _text(p.get("Zahlungsart")),
             "beifahrer": _text(p.get("Beifahrer")),
             "keller": bool((p.get("Keller?") or {}).get("checkbox")),
@@ -208,23 +197,17 @@ def hole_stopps(notion: Notion, tag: str) -> tuple[list[dict], list[str], list[s
 
 # ---------------------------------------------------------------- Sortierung
 
-def zahl(txt: str) -> float | None:
-    """'3', '3.', '03', '2,5' → Zahl; leer/kein Wert → None."""
-    m = re.search(r"\d+(?:[.,]\d+)?", txt or "")
-    return float(m.group().replace(",", ".")) if m else None
-
-
 def sortiere(stopps: list[dict], fahrer_order: list[str], stadt_order: list[str]) -> dict[str, list[dict]]:
     def idx(lst, v):
         return lst.index(v) if v in lst else len(lst)
 
-    # 1. StoppNr. aufsteigend (leer = ans Ende)  2. Stadt in Notion-Optionsreihenfolge.
-    # Python-sort ist stabil: bei Gleichstand bleibt Notions Reihenfolge erhalten.
+    # Stadt in Notion-Optionsreihenfolge. Python-sort ist stabil: bei gleicher Stadt bleibt
+    # Notions Reihenfolge erhalten.
     touren: dict[str, list[dict]] = {}
     for s in stopps:
         touren.setdefault(s["fahrer"] or "Ohne Fahrer", []).append(s)
     for lst in touren.values():
-        lst.sort(key=lambda s: (s.get("pos") is None, s.get("pos") or 0, idx(stadt_order, s["stadt"])))
+        lst.sort(key=lambda s: idx(stadt_order, s["stadt"]))
     reihenfolge = sorted(touren, key=lambda f: (f == "Ohne Fahrer", idx(fahrer_order, f), f))
     return {f: touren[f] for f in reihenfolge}
 
@@ -373,7 +356,7 @@ def baue_pdf(ziel, story: list, titel: str = "Tourschein") -> None:
 
 def lade_touren(tag: str, fahrer: list[str] | None = None,
                 demo: str | None = None) -> dict[str, list[dict]]:
-    """{fahrer: [stopp, …]} in Tour-Reihenfolge (StoppNr., dann Stadt)."""
+    """{fahrer: [stopp, …]} vorsortiert nach Stadt."""
     if demo:
         d = json.loads(Path(demo).read_text(encoding="utf-8"))
         stopps = [s for s in d["stopps"] if s.get("tag", tag) == tag]
@@ -411,33 +394,6 @@ def erzeuge_pdfs(tag: str, datum: str, fahrer: list[str] | None = None,
     touren = lade_touren(tag, fahrer, demo)
     return pdfs_aus_touren(touren, tag, datum), touren
 
-
-def speichere_reihenfolge(touren: dict[str, list[dict]]) -> int:
-    """Schreibt die aktuelle Reihenfolge (1, 2, 3 …) ins Feld StoppNr. zurück.
-    Nur geänderte Einträge werden geschrieben. Gibt die Anzahl Änderungen zurück."""
-    notion = Notion(lade_token())
-    feld = notion.schema(DATA_SOURCE_ID).get("properties", {}).get(POS_FELD)
-    if not feld:
-        raise TourscheinFehler(f"Feld '{POS_FELD}' fehlt in der Anrufliste.")
-    typ = feld["type"]
-
-    def wert(n: int) -> dict:
-        if typ == "number":
-            return {"number": n}
-        if typ == "rich_text":
-            return {"rich_text": [{"text": {"content": str(n)}}]}
-        if typ == "select":
-            return {"select": {"name": str(n)}}
-        raise TourscheinFehler(f"Feld '{POS_FELD}' hat Typ '{typ}' – bitte Zahl oder Text verwenden.")
-
-    geaendert = 0
-    for lst in touren.values():
-        for n, s in enumerate(lst, start=1):
-            if s.get("pos") != n and s.get("id"):
-                notion.update_page(s["id"], {POS_FELD: wert(n)})
-                s["pos"] = float(n)
-                geaendert += 1
-    return geaendert
 
 
 # ---------------------------------------------------------------- Main
