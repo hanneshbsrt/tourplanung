@@ -45,6 +45,9 @@ st.markdown(f"""
   /* Fahrerkarten */
   .ts-fahrer {{ display: flex; justify-content: space-between; align-items: baseline; gap: .5rem; }}
   .ts-fahrer .name {{ font-weight: 700; font-size: 1.08rem; font-stretch: 108%; }}
+  .ts-fahrer .rechts {{ display: flex; align-items: baseline; gap: .45rem; }}
+  .ts-keller {{ background: #4A2C8F; color: #fff; font-size: .74rem; font-weight: 700; letter-spacing: .04em;
+                padding: .1rem .45rem; border-radius: .25rem; white-space: nowrap; }}
   .ts-fahrer .anzahl {{ color: #5B6470; font-size: .88rem; white-space: nowrap; font-variant-numeric: tabular-nums; }}
   .ts-warnzeile {{ background: {WARN_BG}; border-left: 4px solid {WARN}; color: #6B4600; font-size: .86rem;
                    padding: .35rem .6rem; border-radius: 0 .3rem .3rem 0; margin-top: .15rem; }}
@@ -166,11 +169,13 @@ def label(s: dict) -> str:
     zeile2 = []
     if s["stadt"] and s["stadt"].lower() not in s["kunde"].lower():
         zeile2.append(s["stadt"])
-    if s["keller"]:
-        zeile2.append("⚠️ Keller ohne Beifahrer" if ohne_beifahrer(s) else "Keller")
     if s.get("abholung"):
         zeile2.append("Abholung")
-    return s["kunde"] + ("\n" + ", ".join(zeile2) if zeile2 else "")
+    txt = s["kunde"] + ("\n" + ", ".join(zeile2) if zeile2 else "")
+    if s["keller"]:  # eigene, auffällige Zeile
+        txt += ("\n🟪 KELLER · ⚠️ BEIFAHRER FEHLT" if ohne_beifahrer(s)
+                else f"\n🟪 KELLER · Beifahrer: {s['beifahrer']}")
+    return txt
 
 
 # ------------------------------------------------------------------ 2. Reihenfolge
@@ -190,10 +195,13 @@ for i, (fahrer, lst) in enumerate(touren.items()):
         labels.append(l)
         zuordnung[l] = s
     warn = [s["kunde"] for s in lst if ohne_beifahrer(s)]
+    n_keller = sum(1 for s in lst if s["keller"])
+    keller_badge = f'<span class="ts-keller">🟪 {n_keller}× KELLER</span>' if n_keller else ""
     with spalten[i % 3]:
         with st.container(border=True, key=f"karte{'_warn' if warn else ''}_{i}"):
             st.markdown(f'<div class="ts-fahrer"><span class="name">{html.escape(fahrer)}</span>'
-                        f'<span class="anzahl">{plural(len(lst), "Stopp", "Stopps")}</span></div>'
+                        f'<span class="rechts">{keller_badge}'
+                        f'<span class="anzahl">{plural(len(lst), "Stopp", "Stopps")}</span></span></div>'
                         + (f'<div class="ts-warnzeile">⚠️ Keller ohne Beifahrer: '
                            f'{html.escape(", ".join(warn))}</div>' if warn else ""),
                         unsafe_allow_html=True)
