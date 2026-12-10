@@ -119,6 +119,15 @@ class Notion:
     def schema(self, ds_id: str) -> dict:
         return self._check(self.s.get(f"{API}/data_sources/{ds_id}"))
 
+    def update_page(self, page_id: str, properties: dict) -> dict:
+        import time
+        for versuch in range(5):
+            r = self.s.patch(f"{API}/pages/{page_id}", json={"properties": properties})
+            if r.status_code != 429:  # 429 = zu viele Anfragen → kurz warten
+                return self._check(r)
+            time.sleep(float(r.headers.get("Retry-After", 1)) * (versuch + 1))
+        return self._check(r)
+
     def query(self, ds_id: str, body: dict) -> list[dict]:
         out, cursor = [], None
         while True:
@@ -192,6 +201,7 @@ def hole_stopps(notion: Notion, tag: str) -> tuple[list[dict], list[str], list[s
             "notiz": " · ".join(x for x in (_text(p.get("Notiz")), _text(p.get("Text"))) if x),
             "abholung": "ABHOLUNG" in _text(p.get("Bestellabgabe")).upper(),
             "url": pg.get("url", ""),
+            "id": pg.get("id", ""),
         })
     return stopps, fahrer_order, stadt_order
 
@@ -361,12 +371,9 @@ def baue_pdf(ziel, story: list, titel: str = "Tourschein") -> None:
     doc.build(story)
 
 
-def erzeuge_pdfs(tag: str, datum: str, fahrer: list[str] | None = None,
-                 demo: str | None = None) -> tuple[dict[str, bytes], dict[str, list[dict]]]:
-    """Für Streamlit & Co.: gibt ({dateiname: pdf_bytes}, touren) zurück.
-    Enthält pro Fahrer eine PDF plus 'Alle_Tourscheine_<Tag>.pdf'."""
-    import io
-
+def lade_touren(tag: str, fahrer: list[str] | None = None,
+                demo: str | None = None) -> dict[str, list[dict]]:
+    """{fahrer: [stopp, …]} in Tour-Reihenfolge (StoppNr., dann Stadt)."""
     if demo:
         d = json.loads(Path(demo).read_text(encoding="utf-8"))
         stopps = [s for s in d["stopps"] if s.get("tag", tag) == tag]
@@ -379,6 +386,12 @@ def erzeuge_pdfs(tag: str, datum: str, fahrer: list[str] | None = None,
         touren = {f: v for f, v in touren.items() if f in fahrer}
     if not touren:
         raise TourscheinFehler(f"Keine Stopps für {tag} mit Touren-Check gefunden.")
+    return touren
+
+
+def pdfs_aus_touren(touren: dict[str, list[dict]], tag: str, datum: str) -> dict[str, bytes]:
+    """{dateiname: pdf_bytes} – pro Fahrer eine PDF plus 'Alle_Tourscheine_<Tag>.pdf'."""
+    import io
 
     breite = A4[0] - 30 * mm
     dateien, sammel = {}, []
@@ -390,7 +403,41 @@ def erzeuge_pdfs(tag: str, datum: str, fahrer: list[str] | None = None,
     buf = io.BytesIO()
     baue_pdf(buf, sammel[:-1], f"Alle Tourscheine {tag} {datum}")
     dateien[f"Alle_Tourscheine_{tag}.pdf"] = buf.getvalue()
-    return dateien, touren
+    return dateien
+
+
+def erzeuge_pdfs(tag: str, datum: str, fahrer: list[str] | None = None,
+                 demo: str | None = None) -> tuple[dict[str, bytes], dict[str, list[dict]]]:
+    touren = lade_touren(tag, fahrer, demo)
+    return pdfs_aus_touren(touren, tag, datum), touren
+
+
+def speichere_reihenfolge(touren: dict[str, list[dict]]) -> int:
+    """Schreibt die aktuelle Reihenfolge (1, 2, 3 …) ins Feld StoppNr. zurück.
+    Nur geänderte Einträge werden geschrieben. Gibt die Anzahl Änderungen zurück."""
+    notion = Notion(lade_token())
+    feld = notion.schema(DATA_SOURCE_ID).get("properties", {}).get(POS_FELD)
+    if not feld:
+        raise TourscheinFehler(f"Feld '{POS_FELD}' fehlt in der Anrufliste.")
+    typ = feld["type"]
+
+    def wert(n: int) -> dict:
+        if typ == "number":
+            return {"number": n}
+        if typ == "rich_text":
+            return {"rich_text": [{"text": {"content": str(n)}}]}
+        if typ == "select":
+            return {"select": {"name": str(n)}}
+        raise TourscheinFehler(f"Feld '{POS_FELD}' hat Typ '{typ}' – bitte Zahl oder Text verwenden.")
+
+    geaendert = 0
+    for lst in touren.values():
+        for n, s in enumerate(lst, start=1):
+            if s.get("pos") != n and s.get("id"):
+                notion.update_page(s["id"], {POS_FELD: wert(n)})
+                s["pos"] = float(n)
+                geaendert += 1
+    return geaendert
 
 
 # ---------------------------------------------------------------- Main
